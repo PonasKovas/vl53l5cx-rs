@@ -1,6 +1,6 @@
 [package]
 name = "vl53l5cx-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Safe no_std driver for the ST VL53L5CX multizone ToF sensor"
 license = "BSD-3-Clause"

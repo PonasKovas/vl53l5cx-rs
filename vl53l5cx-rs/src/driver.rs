@@ -1,4 +1,4 @@
-use core::{ffi::c_void, marker::PhantomData, mem, ptr};
+use core::{ffi::c_void, marker::PhantomData, mem, mem::MaybeUninit, ptr};
 use embedded_hal::{delay::DelayNs, i2c::I2c};
 use vl53l5cx_sys as sys;
 
@@ -14,40 +14,43 @@ pub struct Ready;
 /// State: ranging.
 pub struct Ranging;
 
-/// VL53L5CX driver. State transitions consume the driver; on failure the
-/// previous-state driver is handed back together with the error.
-pub struct Vl53l5cx<I2C: I2c, D: DelayNs, S> {
+/// Everything the driver keeps: the bus, ST's configuration struct (~2.3 KB) and the last frame.
+/// It lives wherever the caller puts it (usually a `static`) and the driver only holds a
+/// reference to it, so state transitions move a pointer instead of kilobytes. On small MCUs
+/// the by-value version put several copies on the stack at once.
+pub struct Storage<I2C: I2c, D: DelayNs> {
     bus: Bus<I2C, D>,
     dev: sys::VL53L5CX_Configuration,
     results: sys::VL53L5CX_ResultsData,
     zones: u8,
     #[cfg(feature = "motion-indicator")]
     motion: sys::VL53L5CX_Motion_Configuration,
+}
+
+/// VL53L5CX driver. State transitions consume the driver; on failure the
+/// previous-state driver is handed back together with the error.
+pub struct Vl53l5cx<'a, I2C: I2c, D: DelayNs, S> {
+    s: &'a mut Storage<I2C, D>,
     _state: PhantomData<S>,
 }
 
 // ---------------------------------------------------------------- any state
-impl<I2C: I2c, D: DelayNs, S> Vl53l5cx<I2C, D, S> {
-    fn cast<N>(self) -> Vl53l5cx<I2C, D, N> {
+impl<'a, I2C: I2c, D: DelayNs, S> Vl53l5cx<'a, I2C, D, S> {
+    fn cast<N>(self) -> Vl53l5cx<'a, I2C, D, N> {
         Vl53l5cx {
-            bus: self.bus,
-            dev: self.dev,
-            results: self.results,
-            zones: self.zones,
-            #[cfg(feature = "motion-indicator")]
-            motion: self.motion,
+            s: self.s,
             _state: PhantomData,
         }
     }
 
     fn begin(&mut self) {
-        self.bus.error = None;
-        self.dev.platform.ctx = (&mut self.bus as *mut Bus<I2C, D>).cast::<c_void>();
+        self.s.bus.error = None;
+        self.s.dev.platform.ctx = (&mut self.s.bus as *mut Bus<I2C, D>).cast::<c_void>();
     }
 
     fn finish(&mut self, status: u8) -> Result<(), Error<I2C::Error>> {
-        self.dev.platform.ctx = ptr::null_mut();
-        if let Some(e) = self.bus.error.take() {
+        self.s.dev.platform.ctx = ptr::null_mut();
+        if let Some(e) = self.s.bus.error.take() {
             return Err(Error::I2c(e));
         }
         match status {
@@ -65,7 +68,7 @@ impl<I2C: I2c, D: DelayNs, S> Vl53l5cx<I2C, D, S> {
         f: impl FnOnce(*mut sys::VL53L5CX_Configuration) -> u8,
     ) -> Result<(), Error<I2C::Error>> {
         self.begin();
-        let status = f(&mut self.dev);
+        let status = f(&mut self.s.dev);
         self.finish(status)
     }
 
@@ -78,37 +81,53 @@ impl<I2C: I2c, D: DelayNs, S> Vl53l5cx<I2C, D, S> {
         self.call(|dev| unsafe { sys::vl53l5cx_set_i2c_address(dev, u16::from(address) << 1) })
     }
 
-    /// Give back the bus and delay.
+    /// Give back the bus and delay. The storage counts as uninitialised again after this.
     pub fn release(self) -> (I2C, D) {
-        (self.bus.i2c, self.bus.delay)
+        // SAFETY: the storage came in as `MaybeUninit` (never dropped) and this driver, the only
+        // reference to it, is consumed here, so the bus is moved out exactly once.
+        let bus = unsafe { ptr::read(&self.s.bus) };
+        (bus.i2c, bus.delay)
     }
 }
 
 // ------------------------------------------------------------------- Uninit
-impl<I2C: I2c, D: DelayNs> Vl53l5cx<I2C, D, Uninit> {
-    /// New driver at the default address (0x29).
-    pub fn new(i2c: I2C, delay: D) -> Self {
-        Self::with_address(i2c, delay, DEFAULT_I2C_ADDRESS)
+impl<'a, I2C: I2c, D: DelayNs> Vl53l5cx<'a, I2C, D, Uninit> {
+    /// New driver at the default address (0x29), set up in `storage`.
+    pub fn new(storage: &'a mut MaybeUninit<Storage<I2C, D>>, i2c: I2C, delay: D) -> Self {
+        Self::with_address(storage, i2c, delay, DEFAULT_I2C_ADDRESS)
     }
 
-    /// New driver at a 7-bit address.
-    pub fn with_address(i2c: I2C, delay: D, address: u8) -> Self {
-        let mut dev: sys::VL53L5CX_Configuration = unsafe { mem::zeroed() };
-        dev.platform.address = u16::from(address) << 1;
-        dev.platform.read = Some(platform::read_cb::<I2C, D>);
-        dev.platform.write = Some(platform::write_cb::<I2C, D>);
-        dev.platform.wait_ms = Some(platform::wait_cb::<I2C, D>);
-        Self {
-            bus: Bus {
+    /// New driver at a 7-bit address, set up in `storage`. Whatever was in `storage` before
+    /// is overwritten without being dropped.
+    pub fn with_address(
+        storage: &'a mut MaybeUninit<Storage<I2C, D>>,
+        i2c: I2C,
+        delay: D,
+        address: u8,
+    ) -> Self {
+        let p = storage.as_mut_ptr();
+        // SAFETY: every field is written before `assume_init_mut`. The C structs are plain data
+        // that the ULD expects zeroed; `write_bytes` zeroes them in place, a `mem::zeroed()`
+        // value would be built on the stack first.
+        let s = unsafe {
+            ptr::addr_of_mut!((*p).bus).write(Bus {
                 i2c,
                 delay,
                 error: None,
-            },
-            dev,
-            results: unsafe { mem::zeroed() },
-            zones: 0,
+            });
+            ptr::addr_of_mut!((*p).dev).write_bytes(0, 1);
+            ptr::addr_of_mut!((*p).results).write_bytes(0, 1);
+            ptr::addr_of_mut!((*p).zones).write(0);
             #[cfg(feature = "motion-indicator")]
-            motion: unsafe { mem::zeroed() },
+            ptr::addr_of_mut!((*p).motion).write_bytes(0, 1);
+            storage.assume_init_mut()
+        };
+        s.dev.platform.address = u16::from(address) << 1;
+        s.dev.platform.read = Some(platform::read_cb::<I2C, D>);
+        s.dev.platform.write = Some(platform::write_cb::<I2C, D>);
+        s.dev.platform.wait_ms = Some(platform::wait_cb::<I2C, D>);
+        Self {
+            s,
             _state: PhantomData,
         }
     }
@@ -121,7 +140,7 @@ impl<I2C: I2c, D: DelayNs> Vl53l5cx<I2C, D, Uninit> {
     }
 
     /// Upload the firmware and load defaults. Takes a second or two.
-    pub fn init(mut self) -> Result<Vl53l5cx<I2C, D, Ready>, (Self, Error<I2C::Error>)> {
+    pub fn init(mut self) -> Result<Vl53l5cx<'a, I2C, D, Ready>, (Self, Error<I2C::Error>)> {
         match self.call(|dev| unsafe { sys::vl53l5cx_init(dev) }) {
             Ok(()) => Ok(self.cast()),
             Err(e) => Err((self, e)),
@@ -130,7 +149,7 @@ impl<I2C: I2c, D: DelayNs> Vl53l5cx<I2C, D, Uninit> {
 }
 
 // -------------------------------------------------------------------- Ready
-impl<I2C: I2c, D: DelayNs> Vl53l5cx<I2C, D, Ready> {
+impl<'a, I2C: I2c, D: DelayNs> Vl53l5cx<'a, I2C, D, Ready> {
     pub fn resolution(&mut self) -> Result<Resolution, Error<I2C::Error>> {
         let mut v = 0u8;
         self.call(|dev| unsafe { sys::vl53l5cx_get_resolution(dev, &mut v) })?;
@@ -206,14 +225,16 @@ impl<I2C: I2c, D: DelayNs> Vl53l5cx<I2C, D, Ready> {
         self.call(|dev| unsafe { sys::vl53l5cx_set_power_mode(dev, mode.raw()) })
     }
 
-    pub fn start_ranging(mut self) -> Result<Vl53l5cx<I2C, D, Ranging>, (Self, Error<I2C::Error>)> {
+    pub fn start_ranging(
+        mut self,
+    ) -> Result<Vl53l5cx<'a, I2C, D, Ranging>, (Self, Error<I2C::Error>)> {
         let res = match self.resolution() {
             Ok(r) => r,
             Err(e) => return Err((self, e)),
         };
         match self.call(|dev| unsafe { sys::vl53l5cx_start_ranging(dev) }) {
             Ok(()) => {
-                self.zones = res.zones() as u8;
+                self.s.zones = res.zones() as u8;
                 Ok(self.cast())
             }
             Err(e) => Err((self, e)),
@@ -222,7 +243,7 @@ impl<I2C: I2c, D: DelayNs> Vl53l5cx<I2C, D, Ready> {
 }
 
 // ------------------------------------------------------------------ Ranging
-impl<I2C: I2c, D: DelayNs> Vl53l5cx<I2C, D, Ranging> {
+impl<'a, I2C: I2c, D: DelayNs> Vl53l5cx<'a, I2C, D, Ranging> {
     /// Poll whether a new frame is available.
     pub fn check_data_ready(&mut self) -> Result<bool, Error<I2C::Error>> {
         let mut ready = 0u8;
@@ -233,15 +254,18 @@ impl<I2C: I2c, D: DelayNs> Vl53l5cx<I2C, D, Ranging> {
     /// Read the latest frame. Call after `check_data_ready` returned true.
     pub fn get_ranging_data(&mut self) -> Result<Results<'_>, Error<I2C::Error>> {
         self.begin();
-        let status = unsafe { sys::vl53l5cx_get_ranging_data(&mut self.dev, &mut self.results) };
+        let status =
+            unsafe { sys::vl53l5cx_get_ranging_data(&mut self.s.dev, &mut self.s.results) };
         self.finish(status)?;
         Ok(Results {
-            data: &self.results,
-            zones: usize::from(self.zones),
+            data: &self.s.results,
+            zones: usize::from(self.s.zones),
         })
     }
 
-    pub fn stop_ranging(mut self) -> Result<Vl53l5cx<I2C, D, Ready>, (Self, Error<I2C::Error>)> {
+    pub fn stop_ranging(
+        mut self,
+    ) -> Result<Vl53l5cx<'a, I2C, D, Ready>, (Self, Error<I2C::Error>)> {
         match self.call(|dev| unsafe { sys::vl53l5cx_stop_ranging(dev) }) {
             Ok(()) => Ok(self.cast()),
             Err(e) => Err((self, e)),
@@ -252,7 +276,7 @@ impl<I2C: I2c, D: DelayNs> Vl53l5cx<I2C, D, Ranging> {
 // ------------------------------------------------------- plugin: xtalk
 #[cfg(feature = "xtalk")]
 #[doc(cfg(feature = "xtalk"))]
-impl<I2C: I2c, D: DelayNs> Vl53l5cx<I2C, D, Ready> {
+impl<'a, I2C: I2c, D: DelayNs> Vl53l5cx<'a, I2C, D, Ready> {
     /// Run crosstalk calibration (do it before ranging, with a flat target in
     /// the full field of view). `reflectance_percent` 1..=99 (ST recommends
     /// 3), `nb_samples` 1..=16, `distance_mm` 600..=3000. Out-of-range
@@ -303,7 +327,7 @@ impl<I2C: I2c, D: DelayNs> Vl53l5cx<I2C, D, Ready> {
 // ------------------------------------------- plugin: detection thresholds
 #[cfg(feature = "detection-thresholds")]
 #[doc(cfg(feature = "detection-thresholds"))]
-impl<I2C: I2c, D: DelayNs> Vl53l5cx<I2C, D, Ready> {
+impl<'a, I2C: I2c, D: DelayNs> Vl53l5cx<'a, I2C, D, Ready> {
     pub fn detection_thresholds_enabled(&mut self) -> Result<bool, Error<I2C::Error>> {
         let mut v = 0u8;
         self.call(|dev| unsafe { sys::vl53l5cx_get_detection_thresholds_enable(dev, &mut v) })?;
@@ -353,7 +377,7 @@ impl<I2C: I2c, D: DelayNs> Vl53l5cx<I2C, D, Ready> {
 // ------------------------------------------- plugin: motion indicator
 #[cfg(feature = "motion-indicator")]
 #[doc(cfg(feature = "motion-indicator"))]
-impl<I2C: I2c, D: DelayNs> Vl53l5cx<I2C, D, Ready> {
+impl<'a, I2C: I2c, D: DelayNs> Vl53l5cx<'a, I2C, D, Ready> {
     /// Initialise the motion indicator for a resolution. Call before
     /// `start_ranging`.
     pub fn motion_indicator_init(
@@ -362,7 +386,11 @@ impl<I2C: I2c, D: DelayNs> Vl53l5cx<I2C, D, Ready> {
     ) -> Result<(), Error<I2C::Error>> {
         self.begin();
         let status = unsafe {
-            sys::vl53l5cx_motion_indicator_init(&mut self.dev, &mut self.motion, resolution.raw())
+            sys::vl53l5cx_motion_indicator_init(
+                &mut self.s.dev,
+                &mut self.s.motion,
+                resolution.raw(),
+            )
         };
         self.finish(status)
     }
@@ -377,8 +405,8 @@ impl<I2C: I2c, D: DelayNs> Vl53l5cx<I2C, D, Ready> {
         self.begin();
         let status = unsafe {
             sys::vl53l5cx_motion_indicator_set_distance_motion(
-                &mut self.dev,
-                &mut self.motion,
+                &mut self.s.dev,
+                &mut self.s.motion,
                 min_mm,
                 max_mm,
             )
@@ -394,8 +422,8 @@ impl<I2C: I2c, D: DelayNs> Vl53l5cx<I2C, D, Ready> {
         self.begin();
         let status = unsafe {
             sys::vl53l5cx_motion_indicator_set_resolution(
-                &mut self.dev,
-                &mut self.motion,
+                &mut self.s.dev,
+                &mut self.s.motion,
                 resolution.raw(),
             )
         };

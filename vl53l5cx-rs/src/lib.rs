@@ -7,6 +7,17 @@
 //! Power/reset pins (LPn, I2C_RST) are left to the caller: have the sensor
 //! powered with LPn high before calling [`Vl53l5cx::init`].
 //!
+//! The driver's state (ST's configuration struct, the last frame: a few KB) lives in a
+//! [`Storage`] that the caller provides, usually a `static`, so it never sits on the stack:
+//!
+//! ```ignore
+//! // ConstStaticCell: built in place at compile time, no copy through the stack
+//! static TOF: ConstStaticCell<MaybeUninit<Storage<MyI2c, Delay>>> =
+//!     ConstStaticCell::new(MaybeUninit::uninit());
+//! let tof = Vl53l5cx::new(TOF.take(), i2c, Delay);
+//! let tof = tof.init().map_err(|(_, e)| e)?;
+//! ```
+//!
 //! ## Feature Flags
 //!
 //! ### Measurement Outputs
@@ -46,7 +57,7 @@ mod results;
 mod thresholds;
 mod types;
 
-pub use driver::{Ranging, Ready, Uninit, Vl53l5cx};
+pub use driver::{Ranging, Ready, Storage, Uninit, Vl53l5cx};
 pub use error::Error;
 #[cfg(feature = "motion-indicator")]
 #[doc(cfg(feature = "motion-indicator"))]
