@@ -87,12 +87,42 @@ impl<'a, I2C: I2c, D: DelayNs, S> Vl53l5cx<'a, I2C, D, S> {
         self.call(|dev| unsafe { sys::vl53l5cx_set_i2c_address(dev, u16::from(address) << 1) })
     }
 
+    /// Back to `Uninit`, keeping the bus, the storage and the I2C address, forgetting everything
+    /// about the sensor. To recover one that stopped answering: power-cycle it, then `init` again.
+    pub fn into_uninit(self) -> Vl53l5cx<'a, I2C, D, Uninit> {
+        let address = self.s.dev.platform.address;
+        self.s.bus.error = None;
+        // SAFETY: the storage is initialised and only reachable through this driver.
+        unsafe { reset_sensor_state(self.s, address) };
+        self.cast()
+    }
+
     /// Give back the bus and delay. The storage counts as uninitialised again after this.
     pub fn release(self) -> (I2C, D) {
         // SAFETY: the storage came in as `MaybeUninit` (never dropped) and this driver, the only
         // reference to it, is consumed here, so the bus is moved out exactly once.
         let bus = unsafe { ptr::read(&self.s.bus) };
         (bus.i2c, bus.delay)
+    }
+}
+
+/// Zero ST's structs and the zone count, then point the platform layer at our callbacks. The C
+/// structs are plain data that the ULD expects zeroed; `write_bytes` zeroes them in place, a
+/// `mem::zeroed()` value would be built on the stack first (kilobytes).
+///
+/// SAFETY: `p` must be valid for writes; the bus field is not touched.
+unsafe fn reset_sensor_state<I2C: I2c, D: DelayNs>(p: *mut Storage<I2C, D>, address_8bit: u16) {
+    unsafe {
+        ptr::addr_of_mut!((*p).dev).write_bytes(0, 1);
+        ptr::addr_of_mut!((*p).results).write_bytes(0, 1);
+        ptr::addr_of_mut!((*p).zones).write(0);
+        #[cfg(feature = "motion-indicator")]
+        ptr::addr_of_mut!((*p).motion).write_bytes(0, 1);
+        let platform = ptr::addr_of_mut!((*p).dev.platform);
+        (*platform).address = address_8bit;
+        (*platform).read = Some(platform::read_cb::<I2C, D>);
+        (*platform).write = Some(platform::write_cb::<I2C, D>);
+        (*platform).wait_ms = Some(platform::wait_cb::<I2C, D>);
     }
 }
 
@@ -112,26 +142,17 @@ impl<'a, I2C: I2c, D: DelayNs> Vl53l5cx<'a, I2C, D, Uninit> {
         address: u8,
     ) -> Self {
         let p = storage.as_mut_ptr();
-        // SAFETY: every field is written before `assume_init_mut`. The C structs are plain data
-        // that the ULD expects zeroed; `write_bytes` zeroes them in place, a `mem::zeroed()`
-        // value would be built on the stack first.
+        // SAFETY: the bus is written here, every other field by `reset_sensor_state`, all before
+        // `assume_init_mut`.
         let s = unsafe {
             ptr::addr_of_mut!((*p).bus).write(Bus {
                 i2c,
                 delay,
                 error: None,
             });
-            ptr::addr_of_mut!((*p).dev).write_bytes(0, 1);
-            ptr::addr_of_mut!((*p).results).write_bytes(0, 1);
-            ptr::addr_of_mut!((*p).zones).write(0);
-            #[cfg(feature = "motion-indicator")]
-            ptr::addr_of_mut!((*p).motion).write_bytes(0, 1);
+            reset_sensor_state(p, u16::from(address) << 1);
             storage.assume_init_mut()
         };
-        s.dev.platform.address = u16::from(address) << 1;
-        s.dev.platform.read = Some(platform::read_cb::<I2C, D>);
-        s.dev.platform.write = Some(platform::write_cb::<I2C, D>);
-        s.dev.platform.wait_ms = Some(platform::wait_cb::<I2C, D>);
         Self {
             s,
             _state: PhantomData,
