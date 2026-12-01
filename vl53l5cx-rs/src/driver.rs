@@ -27,6 +27,12 @@ pub struct Storage<I2C: I2c, D: DelayNs> {
     motion: sys::VL53L5CX_Motion_Configuration,
 }
 
+// SAFETY: the raw pointers inside ST's structs don't tie the storage to a thread:
+// `platform.ctx` points at this storage's own bus, and only during an FFI call (null otherwise),
+// `default_configuration`/`default_xtalk` point at the ULD's constant tables. The storage is only
+// ever used through one `&mut`, so it is as `Send` as its bus and delay.
+unsafe impl<I2C: I2c + Send, D: DelayNs + Send> Send for Storage<I2C, D> {}
+
 /// VL53L5CX driver. State transitions consume the driver; on failure the
 /// previous-state driver is handed back together with the error.
 pub struct Vl53l5cx<'a, I2C: I2c, D: DelayNs, S> {
